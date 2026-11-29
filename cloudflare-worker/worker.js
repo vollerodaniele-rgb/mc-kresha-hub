@@ -181,9 +181,11 @@ async function serveCalendar(url, env, request, ctx) {
 
   for (const b of await readBookings(env)) {
     if (!b.date || b.date < since) continue;
+    // the feed is written in Brussels time; his phone shows it in his own
+    const w = wallIn(callStart(b), FEED_TZ);
     events.push(icsEvent({
       uid: "call-" + (b.id || b.date + b.time) + "@noiraunoir.com",
-      date: b.date, time: b.time, minutes: Number(b.minutes) || 30,
+      date: w.date, time: w.time, minutes: Number(b.minutes) || 30,
       summary: (b.via === "video" ? "Video call: " : "Call: ") + (b.name || "someone"),
       description: [b.meet ? "Join: " + b.meet : "", b.phone, b.email, b.note ? "\u201c" + b.note + "\u201d" : "", b.reels ? "Reels: " + (b.reels.count || "") + " " + (b.reels.date || "") : ""]
         .filter(Boolean).join("\n")
@@ -2401,7 +2403,7 @@ async function zoomMeeting(env, record) {
     topic: "Call with Noir au Noir: " + record.name,
     type: 2,
     start_time: zoomStart(record.date, record.time),
-    timezone: SHOOT_TZ,
+    timezone: record.tz || SHOOT_TZ,
     duration: Number(record.minutes) || 20,
     agenda: record.note || "",
     settings: {
@@ -2439,16 +2441,22 @@ function callHowText(record) {
   return record.phone ? "I will call you on " + record.phone + "." : "";
 }
 
+function theirTimeLine(record) {
+  if (!record.guestTz || record.guestTz === (record.tz || SHOOT_TZ)) return "";
+  const g = guestWhen(record);
+  return "Their time: " + esc(g.time) + " " + esc(g.label) + (g.date !== record.date ? ", " + esc(prettyDate(g.date)) : "");
+}
+
 async function videoLink(env) {
   const held = await readRecord(env, VIDEO_KEY);
   return held && held.link || "";
 }
 
 async function videoOffered(env, cors) {
-  if (!env.DELIVERIES) return json({ on: false }, 200, cors);
-  const link = await videoLink(env);
-  if (zoomReady(env)) return json({ on: true, name: "Zoom" }, 200, cors);
-  return json({ on: !!link, name: link ? videoName(link) : "" }, 200, cors);
+  if (!env.DELIVERIES) return json({ on: false, tz: SHOOT_TZ }, 200, cors);
+  const [link, tz] = await Promise.all([videoLink(env), callTz(env)]);
+  if (zoomReady(env)) return json({ on: true, name: "Zoom", tz }, 200, cors);
+  return json({ on: !!link, name: link ? videoName(link) : "", tz }, 200, cors);
 }
 
 async function readVideoLink(request, env, cors) {
@@ -2512,7 +2520,7 @@ async function moveMeet(env, record) {
   try {
     await zoomCall(env, "PATCH", "/meetings/" + encodeURIComponent(record.zoom), {
       start_time: zoomStart(record.date, record.time),
-      timezone: SHOOT_TZ,
+      timezone: record.tz || SHOOT_TZ,
       duration: Number(record.minutes) || 20
     });
   } catch (err) {
@@ -2834,8 +2842,53 @@ const HOURS_DEFAULT = {
   minutes: 30,
   notice: 12,              // hours of warning before the earliest one
   ahead: 21,               // how far out they may book
-  note: ""
+  note: "",
+  tz: "Europe/Brussels"    // the zone his hours are in; follows him abroad
 };
+
+/* The zones his hours can be in. Only these, so a typo cannot put every
+   call at the wrong hour. */
+const CALL_TZS = {
+  "Europe/Brussels": "Brussels",
+  "Europe/London": "London",
+  "America/New_York": "New York",
+  "America/Chicago": "Chicago",
+  "America/Denver": "Denver",
+  "America/Los_Angeles": "Los Angeles"
+};
+const tzLabel = (tz) => CALL_TZS[tz] || String(tz || "").split("/").pop().replace(/_/g, " ");
+
+/* A zone the visitor's browser reported, kept only if it is one this
+   runtime knows, so it can be used to print their time in the mail. */
+function guestZone(raw) {
+  const tz = String(raw || "").slice(0, 60);
+  if (!/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(tz)) return "";
+  try { new Intl.DateTimeFormat("en", { timeZone: tz }); return tz; } catch { return ""; }
+}
+
+/* An instant, as the wall date and clock in a zone. */
+function wallIn(ms, tz) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date(ms));
+  const g = (t) => (parts.find((x) => x.type === t) || {}).value || "00";
+  return { date: g("year") + "-" + g("month") + "-" + g("day"), time: g("hour") + ":" + g("minute") };
+}
+
+// a booking's date and time are in the zone it was booked in
+const callStart = (b) => zonedToUtc(b.date, b.time, b.tz || "Europe/Brussels");
+
+/* When the call is for the person who booked it: in their own zone if
+   their browser said, else in the zone of his hours. */
+function guestWhen(record) {
+  const tz = record.guestTz || record.tz || "Europe/Brussels";
+  return { ...wallIn(callStart(record), tz), tz, label: tzLabel(tz) };
+}
+
+async function callTz(env) {
+  return (await readHours(env)).tz;
+}
 
 async function readHours(env) {
   const d = await readRecord(env, HOURS_KEY);
@@ -2848,7 +2901,8 @@ async function readHours(env) {
       minutes: Math.min(180, Math.max(10, Number(d.minutes) || HOURS_DEFAULT.minutes)),
       notice: Math.min(336, Math.max(0, Number(d.notice) ?? HOURS_DEFAULT.notice)),
       ahead: Math.min(120, Math.max(1, Number(d.ahead) || HOURS_DEFAULT.ahead)),
-    note: String(d.note || "")
+    note: String(d.note || ""),
+    tz: CALL_TZS[d.tz] ? d.tz : HOURS_DEFAULT.tz
   };
 }
 
@@ -2884,8 +2938,15 @@ function hoursToSlots(hours, booked) {
   if (end <= start) return [];
 
   const earliest = Date.now() + hours.notice * 3600000;
-  const first = todayThere(SHOOT_TZ);
+  const tz = hours.tz || SHOOT_TZ;
+  const first = todayThere(tz);
   const out = [];
+  const length = hours.minutes * 60000;
+  // every booked call as a span of real time, whatever zone it was booked in
+  const taken = booked.map((b) => {
+    const a = callStart(b);
+    return [a, a + (Number(b.minutes) || hours.minutes) * 60000];
+  });
 
   for (let n = 0; n <= hours.ahead && out.length < 400; n++) {
     const date = addDays(first, n);
@@ -2894,13 +2955,12 @@ function hoursToSlots(hours, booked) {
 
     // starts on the hour and the half hour, whatever the call length;
     // a start that would run into a booked call is not offered
-    const taken = booked.filter((b) => b.date === date)
-      .map((b) => [asMinutes(b.time), asMinutes(b.time) + (Number(b.minutes) || hours.minutes)]);
     const first30 = Math.ceil(start / HOURS_STEP) * HOURS_STEP;
     for (let m = first30; m + hours.minutes <= end && out.length < 400; m += HOURS_STEP) {
       const time = asClock(m);
-      if (zonedToUtc(date, time, SHOOT_TZ) < earliest) continue;
-      if (taken.some(([a, z]) => m < z && m + hours.minutes > a)) continue;
+      const at = zonedToUtc(date, time, tz);
+      if (at < earliest) continue;
+      if (taken.some(([a, z]) => at < z && at + length > a)) continue;
       out.push({ date, time });
     }
   }
@@ -3120,8 +3180,11 @@ async function listCalls(request, url, env, cors) {
   if (!await mayWrite(env, key)) return json({ error: "no" }, 403, cors);
 
   const { slots, minutes, note } = await readSlots(env);
+  const ctz = await callTz(env);
   return json({
-    booked: await readBookings(env),
+    // shown in the zone his hours are in now, wherever each was booked
+    booked: (await readBookings(env)).map((b) => ({ ...b, ...wallIn(callStart(b), ctz), bookedIn: b.tz || SHOOT_TZ })),
+    tz: ctz,
     asks: await readAsks(env),
     invites: await listInvites(env),
     hours: await readHours(env),
@@ -3206,6 +3269,9 @@ async function handleCall(request, env, ctx, cors) {
       date, time, name, email, phone, note: about,
       minutes,
       via,
+      // the zone his hours were in when they booked, and theirs
+      tz: await callTz(env),
+      guestTz: guestZone(body.guestTz),
       invite: from || "",
       ref,
       code,
@@ -3273,6 +3339,7 @@ async function handleCall(request, env, ctx, cors) {
       ...booking,
       id: slotId(date, time),
       date, time,
+      tz: await callTz(env),
       movedFrom: booking.date + " " + booking.time,
       // a moved call has not been reminded about its new day yet
       reminded: false
@@ -3371,7 +3438,8 @@ async function handleCall(request, env, ctx, cors) {
       minutes: Math.min(180, Math.max(10, Number(body.minutes) || HOURS_DEFAULT.minutes)),
       notice: Math.min(336, Math.max(0, Number(body.notice) ?? HOURS_DEFAULT.notice)),
       ahead: Math.min(120, Math.max(1, Number(body.ahead) || HOURS_DEFAULT.ahead)),
-      note: String(body.note || "").slice(0, 300)
+      note: String(body.note || "").slice(0, 300),
+      tz: CALL_TZS[body.tz] ? body.tz : HOURS_DEFAULT.tz
     };
 
     if (!hours.days.length) return json({ error: "pick at least one day" }, 400, cors);
@@ -3564,14 +3632,16 @@ async function confirmCall(env, record, movedFrom) {
     record.ref ? "Sent by a partner" : "",
     reelsLine(record),
     codeLine(record),
-    esc(prettyDate(record.date)) + " at " + esc(record.time),
+    esc(prettyDate(record.date)) + " at " + esc(record.time) + " " + esc(tzLabel(record.tz || SHOOT_TZ)),
+    theirTimeLine(record),
     record.note ? "\n" + esc(record.note) : ""
   ].filter(Boolean).join("\n"), movedFrom ? null : confirmButton("book", record));
 
   if (!env.RESEND_API_KEY || !env.MAIL_FROM) return;
 
   const first = record.name.split(/\s+/)[0];
-  const subject = (movedFrom ? "Moved: " : "Booked: ") + prettyDate(record.date) + " at " + record.time;
+  const g = guestWhen(record);
+  const subject = (movedFrom ? "Moved: " : "Booked: ") + prettyDate(g.date) + " at " + g.time;
 
   const video = record.via === "video";
   const ics = buildIcs({
@@ -3582,7 +3652,8 @@ async function confirmCall(env, record, movedFrom) {
     focus: video && record.meet ? "Join: " + record.meet : "A call with Noir au Noir",
     stamp: Date.now(),
     minutes: record.minutes || 20,
-    summary: "Call with Noir au Noir"
+    summary: "Call with Noir au Noir",
+    tz: record.tz
   });
 
   const html = mailHtml({
@@ -3592,11 +3663,11 @@ async function confirmCall(env, record, movedFrom) {
       (movedFrom ? " The old one is cancelled." : ""),
     detail: {
       label: "The call",
-      big: prettyDate(record.date) + ", " + record.time,
+      big: prettyDate(g.date) + ", " + g.time,
       // saying who rings whom, or both sides sit waiting for the other
       // plain text, not markup: this whole line is escaped downstream,
       // so an entity here arrives on the page as its own source
-      sub: record.minutes + " minutes" + callHow(record)
+      sub: record.minutes + " minutes, " + g.label + " time" + callHow(record)
     },
     quote: "",
     action: video && record.meet
@@ -3605,7 +3676,7 @@ async function confirmCall(env, record, movedFrom) {
     foot: "If something comes up, just reply to this and we will find another time."
   });
 
-  const text = [subject, "",
+  const text = [subject + " (" + g.label + " time)", "",
     record.minutes + " minutes.",
     callHowText(record),
     "", "Reply to this if you need to move it.", "Noir au Noir"].filter(Boolean).join("\n");
@@ -4269,8 +4340,8 @@ function icsEscape(s) {
     .replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
 }
 
-function buildIcs({ slug, date, time, location, focus, stamp, minutes, summary }) {
-  const start = zonedToUtc(date, time, SHOOT_TZ);
+function buildIcs({ slug, date, time, location, focus, stamp, minutes, summary, tz }) {
+  const start = zonedToUtc(date, time, tz || SHOOT_TZ);
   // a call lasts its minutes; a shoot the usual hours
   const end = start + (minutes ? minutes * 60000 : SHOOT_HOURS * 3600000);
 
@@ -5040,7 +5111,9 @@ async function morningBrief(env, sayNothing) {
   const coming = [];
 
   if (env.DELIVERIES) {
-    for (const b of await readBookings(env)) {
+    const ctz = await callTz(env);
+    for (const raw of await readBookings(env)) {
+      const b = { ...raw, ...wallIn(callStart(raw), ctz) };
       if (b.date >= today && b.date <= soon) {
         coming.push({
           date: b.date, time: b.time,
@@ -5162,10 +5235,10 @@ async function morningBrief(env, sayNothing) {
 async function remindTomorrow(env) {
   if (!env.DELIVERIES || !env.RESEND_API_KEY || !env.MAIL_FROM) return;
 
-  const tomorrow = addDays(todayThere(SHOOT_TZ), 1);
-
   for (const booking of await readBookings(env)) {
-    if (booking.date !== tomorrow || booking.reminded) continue;
+    // tomorrow where they are, which is not always tomorrow here
+    const g = guestWhen(booking);
+    if (g.date !== addDays(todayThere(g.tz), 1) || booking.reminded) continue;
     if (!booking.email) continue;
 
     const sent = await mailReminder(env, booking);
@@ -5186,7 +5259,8 @@ async function remindTomorrow(env) {
 
 async function mailReminder(env, record) {
   const first = String(record.name || "").split(/\s+/)[0];
-  const when = prettyDate(record.date) + ", " + record.time;
+  const g = guestWhen(record);
+  const when = prettyDate(g.date) + ", " + g.time + " (" + g.label + " time)";
 
   /* Only a booking made since moving existed has a secret, so older
      ones get the reply line alone rather than a button that could not
@@ -5242,7 +5316,7 @@ async function mailReminder(env, record) {
         from: env.MAIL_FROM,
         to: [record.email],
         reply_to: REPLY_TO,
-        subject: "Tomorrow at " + record.time,
+        subject: "Tomorrow at " + g.time,
         html, text
       })
     });
