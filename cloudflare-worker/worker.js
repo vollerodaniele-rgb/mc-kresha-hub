@@ -184,8 +184,8 @@ async function serveCalendar(url, env, request, ctx) {
     events.push(icsEvent({
       uid: "call-" + (b.id || b.date + b.time) + "@noiraunoir.com",
       date: b.date, time: b.time, minutes: Number(b.minutes) || 30,
-      summary: "Call: " + (b.name || "someone"),
-      description: [b.phone, b.email, b.note ? "\u201c" + b.note + "\u201d" : "", b.reels ? "Reels: " + (b.reels.count || "") + " " + (b.reels.date || "") : ""]
+      summary: (b.via === "video" ? "Video call: " : "Call: ") + (b.name || "someone"),
+      description: [b.meet ? "Join: " + b.meet : "", b.phone, b.email, b.note ? "\u201c" + b.note + "\u201d" : "", b.reels ? "Reels: " + (b.reels.count || "") + " " + (b.reels.date || "") : ""]
         .filter(Boolean).join("\n")
     }));
   }
@@ -345,6 +345,8 @@ export default {
       if (url.pathname === "/codes") return listCodes(request, url, env, cors);
       if (url.pathname === "/people") return listPeople(request, url, env, cors);
       if (url.pathname === "/gear") return readGear(request, env, cors);
+      if (url.pathname === "/google/callback") return googleCallback(url, env);
+      if (url.pathname === "/google/status") return googleStatus(request, env, cors);
       if (url.pathname === "/key") return keyInfo(request, env, cors);
       if (url.pathname === "/calendar.ics") return serveCalendar(url, env, request, ctx);
       if (url.pathname === "/calendar/link") return calendarLink(request, env, cors, false);
@@ -428,6 +430,9 @@ export default {
     if (new URL(request.url).pathname === "/gear/save") {
       return saveGear(request, env, cors);
     }
+
+    if (new URL(request.url).pathname === "/google/start") return googleStart(request, env, cors);
+    if (new URL(request.url).pathname === "/google/forget") return googleForget(request, env, cors);
 
     let data;
     try {
@@ -2345,6 +2350,253 @@ async function removePerson(request, env, cors) {
   return json({ ok: true }, 200, cors);
 }
 
+/* ============ GOOGLE MEET ============ */
+/* A video call is a real event on his Google Calendar with a Meet link,
+   made the moment it is booked, moved with it and deleted with it.
+
+   His Google account is connected once from the dashboard. The app's
+   id and secret are worker secrets he sets himself; the long-lived
+   permission Google hands back is kept here, private, and can be
+   withdrawn from the dashboard or from his Google account at any time.
+
+   Google failing never fails a booking: the call is booked, he is told
+   on Telegram that the link is missing, and the guest is told the link
+   follows. */
+const GOOGLE_TOKEN = "_google/token.json";
+const googleStateKey = (s) => "_google/state/" + s + ".json";
+const GOOGLE_SCOPE = "openid email https://www.googleapis.com/auth/calendar.events";
+let googleAccessCache = null;
+
+const googleReady = (env) => !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
+const googleRedirect = (env) => (env.PUBLIC_URL || "https://kresha-idea-box.vollerodaniele.workers.dev") + "/google/callback";
+
+function callHow(record) {
+  if (record.via === "video") return record.meet ? " · Google Meet, link below" : " · Google Meet, the link follows by email";
+  return record.phone ? " · I will call you on " + record.phone : "";
+}
+function callHowText(record) {
+  if (record.via === "video") return record.meet ? "Google Meet: " + record.meet : "A Google Meet. The link follows by email.";
+  return record.phone ? "I will call you on " + record.phone + "." : "";
+}
+
+async function studioKeyOk(request, env) {
+  const key = request.headers.get("X-Studio-Key") || "";
+  return !!key && await mayWrite(env, key);
+}
+
+async function googleStatus(request, env, cors) {
+  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
+  const held = await readRecord(env, GOOGLE_TOKEN);
+  return json({
+    ready: googleReady(env),
+    connected: !!(held && held.refresh),
+    email: held && held.email || "",
+    at: held && held.at || "",
+    broken: !!(held && held.broken)
+  }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function googleStart(request, env, cors) {
+  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
+  if (!googleReady(env)) return json({ error: "the Google app id and secret are not set on the relay yet" }, 409, cors);
+  const state = newTransferId();
+  await env.DELIVERIES.put(googleStateKey(state), JSON.stringify({ at: Date.now() }));
+  const q = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    redirect_uri: googleRedirect(env),
+    response_type: "code",
+    scope: GOOGLE_SCOPE,
+    access_type: "offline",
+    prompt: "consent",
+    include_granted_scopes: "true",
+    state
+  });
+  return json({ url: "https://accounts.google.com/o/oauth2/v2/auth?" + q }, 200, cors);
+}
+
+async function googleForget(request, env, cors) {
+  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
+  const held = await readRecord(env, GOOGLE_TOKEN);
+  if (held && held.refresh) {
+    // tell Google too, so the permission is gone there and not only here
+    try {
+      await fetch("https://oauth2.googleapis.com/revoke?token=" + encodeURIComponent(held.refresh), { method: "POST" });
+    } catch { /* forgotten here either way */ }
+  }
+  await env.DELIVERIES.delete(GOOGLE_TOKEN);
+  googleAccessCache = null;
+  return json({ ok: true }, 200, cors);
+}
+
+function googlePage(title, line) {
+  const html = '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">' +
+    "<title>" + esc(title) + "</title></head>" +
+    '<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#000;color:#F2F2F2;font-family:system-ui,sans-serif;text-align:center;padding:1.5rem">' +
+    '<div><p style="letter-spacing:0.3em;font-size:0.7rem;color:#888">NOIR AU NOIR</p>' +
+    '<h1 style="font-weight:500;font-size:2rem;margin:0.6rem 0">' + esc(title) + "</h1>" +
+    '<p style="color:#aaa">' + esc(line) + "</p>" +
+    '<p><a href="https://noiraunoir.com/admin/" style="color:#F2F2F2">Back to the dashboard</a></p></div></body></html>';
+  return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+}
+
+async function googleCallback(url, env) {
+  if (!env.DELIVERIES || !googleReady(env)) return googlePage("Not set up", "The relay has no Google app yet.");
+  const state = String(url.searchParams.get("state") || "");
+  const code = String(url.searchParams.get("code") || "");
+  if (url.searchParams.get("error")) return googlePage("Not connected", "Google said: " + url.searchParams.get("error"));
+  if (!TRANSFER_RE.test(state) || !code) return googlePage("Not connected", "That link is not one the dashboard made.");
+
+  // one use, fifteen minutes: a stolen or replayed link does nothing
+  const held = await readRecord(env, googleStateKey(state));
+  await env.DELIVERIES.delete(googleStateKey(state));
+  if (!held || Date.now() - Number(held.at) > 15 * 60000) {
+    return googlePage("Not connected", "That took too long. Press Connect in the dashboard again.");
+  }
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      code,
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      redirect_uri: googleRedirect(env),
+      grant_type: "authorization_code"
+    })
+  });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok || !out.refresh_token) {
+    console.log("google token exchange failed:", res.status, JSON.stringify(out).slice(0, 300));
+    return googlePage("Not connected", "Google did not hand over the permission. Press Connect again.");
+  }
+
+  let email = "";
+  try {
+    const part = String(out.id_token || "").split(".")[1] || "";
+    email = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))).email || "";
+  } catch { /* the email is only for showing which account */ }
+
+  await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify({ refresh: out.refresh_token, email, at: new Date().toISOString() }));
+  googleAccessCache = { token: out.access_token, until: Date.now() + (Number(out.expires_in || 3600) - 120) * 1000 };
+  return googlePage("Connected", "Video calls booked from now on get a Google Meet link" + (email ? " on " + email : "") + ".");
+}
+
+async function googleAccess(env) {
+  if (googleAccessCache && googleAccessCache.until > Date.now()) return googleAccessCache.token;
+  if (!googleReady(env)) return "";
+  const held = await readRecord(env, GOOGLE_TOKEN);
+  if (!held || !held.refresh) return "";
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      refresh_token: held.refresh,
+      grant_type: "refresh_token"
+    })
+  });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok || !out.access_token) {
+    console.log("google refresh failed:", res.status, JSON.stringify(out).slice(0, 300));
+    // withdrawn or expired: say so once, then wait to be reconnected
+    if (out.error === "invalid_grant" && !held.broken) {
+      held.broken = true;
+      await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify(held));
+      await telegram(env, "<b>Google is disconnected</b>\nVideo calls are still booked, but without a Meet link. Reconnect in the dashboard, Agenda.");
+    }
+    return "";
+  }
+  if (held.broken) { delete held.broken; await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify(held)); }
+  googleAccessCache = { token: out.access_token, until: Date.now() + (Number(out.expires_in || 3600) - 120) * 1000 };
+  return out.access_token;
+}
+
+/* "2026-12-05", "14:30", 20 -> the wall-clock start and end, in Gent */
+function meetTimes(date, time, minutes) {
+  const start = new Date(date + "T" + (time || "09:00") + ":00Z");
+  const end = new Date(start.getTime() + (Number(minutes) || 20) * 60000);
+  const wall = (d) => d.toISOString().slice(0, 19);
+  return {
+    start: { dateTime: wall(start), timeZone: SHOOT_TZ },
+    end: { dateTime: wall(end), timeZone: SHOOT_TZ }
+  };
+}
+
+async function saveBookingRecord(env, record) {
+  await env.DELIVERIES.put(bookingKey(record.id), JSON.stringify(record), {
+    httpMetadata: { contentType: "application/json" }
+  });
+}
+
+async function addMeet(env, record) {
+  if (record.via !== "video") return;
+  try {
+    const token = await googleAccess(env);
+    if (!token) return;
+    const calendar = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+    const res = await fetch(calendar + "?conferenceDataVersion=1&sendUpdates=none", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        summary: "Video call: " + record.name,
+        description: [record.email, record.phone, record.note ? "\u201c" + record.note + "\u201d" : "",
+          "Booked on noiraunoir.com/call"].filter(Boolean).join("\n"),
+        ...meetTimes(record.date, record.time, record.minutes),
+        conferenceData: { createRequest: { requestId: record.move || newTransferId(), conferenceSolutionKey: { type: "hangoutsMeet" } } }
+      })
+    });
+    let event = await res.json().catch(() => ({}));
+    if (!res.ok) { console.log("meet create failed:", res.status, JSON.stringify(event).slice(0, 300)); return; }
+
+    // Google sometimes finishes the Meet a moment after the event
+    for (let i = 0; i < 3 && !event.hangoutLink; i++) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const again = await fetch(calendar + "/" + encodeURIComponent(event.id), { headers: { Authorization: "Bearer " + token } });
+      if (again.ok) event = await again.json();
+    }
+    record.gevent = event.id;
+    record.meet = event.hangoutLink || "";
+    await saveBookingRecord(env, record);
+  } catch (err) {
+    console.log("meet error:", String(err));
+  }
+}
+
+async function moveMeet(env, record) {
+  if (record.via !== "video") return;
+  if (!record.gevent) return addMeet(env, record);
+  try {
+    const token = await googleAccess(env);
+    if (!token) return;
+    const res = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events/" +
+      encodeURIComponent(record.gevent) + "?sendUpdates=none", {
+      method: "PATCH",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify(meetTimes(record.date, record.time, record.minutes))
+    });
+    if (!res.ok) console.log("meet move failed:", res.status, (await res.text()).slice(0, 300));
+  } catch (err) {
+    console.log("meet move error:", String(err));
+  }
+}
+
+async function dropMeet(env, record) {
+  try {
+    const token = await googleAccess(env);
+    if (!token) return;
+    await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events/" +
+      encodeURIComponent(record.gevent) + "?sendUpdates=none", {
+      method: "DELETE",
+      headers: { Authorization: "Bearer " + token }
+    });
+  } catch (err) {
+    console.log("meet delete error:", String(err));
+  }
+}
+
 /* ============ GEAR ============ */
 /* The studio's gear, the kit each kind of shoot takes, and the packing
    list of every shoot, as one record. One person edits it, so the whole
@@ -2973,8 +3225,10 @@ async function handleCall(request, env, ctx, cors) {
     if (body.website) return json({ ok: true }, 201, cors);
     if (!name) return json({ error: "no name" }, 400, cors);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return json({ error: "bad email" }, 400, cors);
+    // phone unless they chose video; a video call needs no number
+    const via = body.via === "video" ? "video" : "phone";
     // a call with no number is not a call anybody can make
-    if (!phone) return json({ error: "bad phone" }, 400, cors);
+    if (via === "phone" && !phone) return json({ error: "bad phone" }, 400, cors);
 
     // a personal link offers its own times; the open page offers the
     // shared ones. Either way the slot must still be free for everyone.
@@ -3012,6 +3266,7 @@ async function handleCall(request, env, ctx, cors) {
       id: slotId(date, time),
       date, time, name, email, phone, note: about,
       minutes,
+      via,
       invite: from || "",
       ref,
       code,
@@ -3035,7 +3290,8 @@ async function handleCall(request, env, ctx, cors) {
       });
     }
 
-    ctx.waitUntil(confirmCall(env, record));
+    // the Meet link first, so the confirmation can carry it
+    ctx.waitUntil(addMeet(env, record).then(() => confirmCall(env, record)));
     ctx.waitUntil(rememberPerson(env, record, record.reels ? "reels" : record.invite ? "invite" : "call"));
     return json({ ok: true }, 201, cors);
   }
@@ -3099,7 +3355,8 @@ async function handleCall(request, env, ctx, cors) {
       }
     }
 
-    ctx.waitUntil(confirmCall(env, moved, booking));
+    // same Meet link, new time on his calendar
+    ctx.waitUntil(moveMeet(env, moved).then(() => confirmCall(env, moved, booking)));
     return json({ ok: true }, 200, cors);
   }
 
@@ -3340,6 +3597,7 @@ async function handleCall(request, env, ctx, cors) {
             });
           }
         }
+        if (record.gevent) ctx.waitUntil(dropMeet(env, record));
       } catch { /* the booking still goes */ }
     }
 
@@ -3361,6 +3619,9 @@ async function confirmCall(env, record, movedFrom) {
     // &lt; &gt; and &amp;, so anything else arrives as literal text
     esc(record.name) + " · " + esc(record.email),
     record.phone ? "<b>" + esc(record.phone) + "</b>" : "",
+    record.via === "video"
+      ? (record.meet ? "Video call: " + esc(record.meet) : "<b>Video call, but no Meet link was made.</b> Send them one by hand.")
+      : "",
     record.ref ? "Sent by a partner" : "",
     reelsLine(record),
     codeLine(record),
@@ -3373,13 +3634,16 @@ async function confirmCall(env, record, movedFrom) {
   const first = record.name.split(/\s+/)[0];
   const subject = (movedFrom ? "Moved: " : "Booked: ") + prettyDate(record.date) + " at " + record.time;
 
+  const video = record.via === "video";
   const ics = buildIcs({
     slug: "call",
     date: record.date,
     time: record.time,
-    location: "",
-    focus: "A call with Noir au Noir",
-    stamp: Date.now()
+    location: video ? (record.meet || "Google Meet") : "",
+    focus: video && record.meet ? "Join: " + record.meet : "A call with Noir au Noir",
+    stamp: Date.now(),
+    minutes: record.minutes || 20,
+    summary: "Call with Noir au Noir"
   });
 
   const html = mailHtml({
@@ -3393,17 +3657,18 @@ async function confirmCall(env, record, movedFrom) {
       // saying who rings whom, or both sides sit waiting for the other
       // plain text, not markup: this whole line is escaped downstream,
       // so an entity here arrives on the page as its own source
-      sub: record.minutes + " minutes" +
-        (record.phone ? " · I will call you on " + record.phone : "")
+      sub: record.minutes + " minutes" + callHow(record)
     },
     quote: "",
-    action: { text: "See the work", url: "https://noiraunoir.com/demo/" },
+    action: video && record.meet
+      ? { text: "Join the call", url: record.meet }
+      : { text: "See the work", url: "https://noiraunoir.com/demo/" },
     foot: "If something comes up, just reply to this and we will find another time."
   });
 
   const text = [subject, "",
     record.minutes + " minutes.",
-    record.phone ? "I will call you on " + record.phone + "." : "",
+    callHowText(record),
     "", "Reply to this if you need to move it.", "Noir au Noir"].filter(Boolean).join("\n");
 
   try {
@@ -4065,9 +4330,10 @@ function icsEscape(s) {
     .replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
 }
 
-function buildIcs({ slug, date, time, location, focus, stamp }) {
+function buildIcs({ slug, date, time, location, focus, stamp, minutes, summary }) {
   const start = zonedToUtc(date, time, SHOOT_TZ);
-  const end = start + SHOOT_HOURS * 3600000;
+  // a call lasts its minutes; a shoot the usual hours
+  const end = start + (minutes ? minutes * 60000 : SHOOT_HOURS * 3600000);
 
   return [
     "BEGIN:VCALENDAR",
@@ -4079,7 +4345,7 @@ function buildIcs({ slug, date, time, location, focus, stamp }) {
     "DTSTAMP:" + icsStamp(stamp),
     "DTSTART:" + icsStamp(start),
     "DTEND:" + icsStamp(end),
-    icsFold("SUMMARY:" + icsEscape("Shoot with Noir au Noir")),
+    icsFold("SUMMARY:" + icsEscape(summary || "Shoot with Noir au Noir")),
     location ? icsFold("LOCATION:" + icsEscape(location)) : "",
     focus ? icsFold("DESCRIPTION:" + icsEscape(focus)) : "",
     "END:VEVENT",
@@ -4839,7 +5105,7 @@ async function morningBrief(env, sayNothing) {
       if (b.date >= today && b.date <= soon) {
         coming.push({
           date: b.date, time: b.time,
-          what: "Call, " + b.name + (b.phone ? ", " + b.phone : "")
+          what: (b.via === "video" ? "Video call, " : "Call, ") + b.name + (b.via !== "video" && b.phone ? ", " + b.phone : "")
         });
       }
     }
@@ -4990,31 +5256,36 @@ async function mailReminder(env, record) {
     ? { text: "Move the call", url: "https://noiraunoir.com/call/#move-" + record.move }
     : null;
 
+  const video = record.via === "video" && record.meet;
   const html = mailHtml({
     headline: "We speak tomorrow",
     lead: (first ? esc(first) + ", a" : "A") +
-      " reminder that our call is tomorrow. I will ring you, so there is " +
-      "nothing for you to join and nothing to prepare.",
+      (video
+        ? " reminder that our call is tomorrow. It is a Google Meet: open the link a minute before, " +
+          "nothing to install, it works in the browser."
+        : " reminder that our call is tomorrow. I will ring you, so there is " +
+          "nothing for you to join and nothing to prepare."),
     detail: {
       label: "Tomorrow",
       big: when,
       // the character itself, never an entity: this line is escaped
       // downstream and an entity would arrive as its own source
-      sub: (record.minutes || 20) + " minutes" +
-        (record.phone ? " · I will call you on " + record.phone : "")
+      sub: (record.minutes || 20) + " minutes" + callHow(record)
     },
     quote: "",
-    action: move,
-    foot: move
-      ? "Or just reply to this, whichever is easier."
-      : "If something has come up, reply to this and we will find another time."
+    action: video ? { text: "Join the call", url: record.meet } : move,
+    foot: video
+      ? (move ? "Need another time? Move it here: " + move.url : "If something has come up, reply to this and we will find another time.")
+      : move
+        ? "Or just reply to this, whichever is easier."
+        : "If something has come up, reply to this and we will find another time."
   });
 
   const text = [
     "We speak tomorrow",
     "",
     when + ", " + (record.minutes || 20) + " minutes.",
-    record.phone ? "I will call you on " + record.phone + "." : "",
+    callHowText(record),
     "",
     move ? "To move it: " + move.url : "If something has come up, just reply to this.",
     "",
