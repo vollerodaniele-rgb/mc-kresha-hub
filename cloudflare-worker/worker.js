@@ -345,8 +345,8 @@ export default {
       if (url.pathname === "/codes") return listCodes(request, url, env, cors);
       if (url.pathname === "/people") return listPeople(request, url, env, cors);
       if (url.pathname === "/gear") return readGear(request, env, cors);
-      if (url.pathname === "/google/callback") return googleCallback(url, env);
-      if (url.pathname === "/google/status") return googleStatus(request, env, cors);
+      if (url.pathname === "/call/video") return videoOffered(env, cors);
+      if (url.pathname === "/video/link") return readVideoLink(request, env, cors);
       if (url.pathname === "/key") return keyInfo(request, env, cors);
       if (url.pathname === "/calendar.ics") return serveCalendar(url, env, request, ctx);
       if (url.pathname === "/calendar/link") return calendarLink(request, env, cors, false);
@@ -431,8 +431,7 @@ export default {
       return saveGear(request, env, cors);
     }
 
-    if (new URL(request.url).pathname === "/google/start") return googleStart(request, env, cors);
-    if (new URL(request.url).pathname === "/google/forget") return googleForget(request, env, cors);
+    if (new URL(request.url).pathname === "/video/link") return saveVideoLink(request, env, cors);
 
     let data;
     try {
@@ -2350,179 +2349,133 @@ async function removePerson(request, env, cors) {
   return json({ ok: true }, 200, cors);
 }
 
-/* ============ GOOGLE MEET ============ */
-/* A video call is a real event on his Google Calendar with a Meet link,
-   made the moment it is booked, moved with it and deleted with it.
+/* ============ VIDEO CALLS ============ */
+/* A call booked as video gets its own Zoom meeting, made the moment it
+   is booked, moved with it and deleted with it. Zoom is reached with a
+   Server-to-Server app on his account: three worker secrets he sets
+   himself (ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET), no
+   sign-in step, nothing that expires.
 
-   His Google account is connected once from the dashboard. The app's
-   id and secret are worker secrets he sets himself; the long-lived
-   permission Google hands back is kept here, private, and can be
-   withdrawn from the dashboard or from his Google account at any time.
+   Behind it, one fixed link set in the dashboard (his personal room),
+   used if Zoom is not set up or refuses. Either way the link only goes
+   to someone who has booked: the page learns whether video is offered,
+   never a link. Zoom failing never fails a booking. */
+const VIDEO_KEY = "_call/video.json";
+let zoomCache = null;
 
-   Google failing never fails a booking: the call is booked, he is told
-   on Telegram that the link is missing, and the guest is told the link
-   follows. */
-const GOOGLE_TOKEN = "_google/token.json";
-const googleStateKey = (s) => "_google/state/" + s + ".json";
-const GOOGLE_SCOPE = "openid email https://www.googleapis.com/auth/calendar.events";
-let googleAccessCache = null;
+const zoomReady = (env) => !!(env.ZOOM_ACCOUNT_ID && env.ZOOM_CLIENT_ID && env.ZOOM_CLIENT_SECRET);
 
-const googleReady = (env) => !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
-const googleRedirect = (env) => (env.PUBLIC_URL || "https://kresha-idea-box.vollerodaniele.workers.dev") + "/google/callback";
-
-function callHow(record) {
-  if (record.via === "video") return record.meet ? " · Google Meet, link below" : " · Google Meet, the link follows by email";
-  return record.phone ? " · I will call you on " + record.phone : "";
-}
-function callHowText(record) {
-  if (record.via === "video") return record.meet ? "Google Meet: " + record.meet : "A Google Meet. The link follows by email.";
-  return record.phone ? "I will call you on " + record.phone + "." : "";
-}
-
-async function studioKeyOk(request, env) {
-  const key = request.headers.get("X-Studio-Key") || "";
-  return !!key && await mayWrite(env, key);
-}
-
-async function googleStatus(request, env, cors) {
-  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
-  const held = await readRecord(env, GOOGLE_TOKEN);
-  return json({
-    ready: googleReady(env),
-    connected: !!(held && held.refresh),
-    email: held && held.email || "",
-    at: held && held.at || "",
-    broken: !!(held && held.broken)
-  }, 200, { ...cors, "Cache-Control": "no-store" });
-}
-
-async function googleStart(request, env, cors) {
-  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
-  if (!googleReady(env)) return json({ error: "the Google app id and secret are not set on the relay yet" }, 409, cors);
-  const state = newTransferId();
-  await env.DELIVERIES.put(googleStateKey(state), JSON.stringify({ at: Date.now() }));
-  const q = new URLSearchParams({
-    client_id: env.GOOGLE_CLIENT_ID,
-    redirect_uri: googleRedirect(env),
-    response_type: "code",
-    scope: GOOGLE_SCOPE,
-    access_type: "offline",
-    prompt: "consent",
-    include_granted_scopes: "true",
-    state
-  });
-  return json({ url: "https://accounts.google.com/o/oauth2/v2/auth?" + q }, 200, cors);
-}
-
-async function googleForget(request, env, cors) {
-  if (!await studioKeyOk(request, env)) return json({ error: "no" }, 403, cors);
-  const held = await readRecord(env, GOOGLE_TOKEN);
-  if (held && held.refresh) {
-    // tell Google too, so the permission is gone there and not only here
-    try {
-      await fetch("https://oauth2.googleapis.com/revoke?token=" + encodeURIComponent(held.refresh), { method: "POST" });
-    } catch { /* forgotten here either way */ }
-  }
-  await env.DELIVERIES.delete(GOOGLE_TOKEN);
-  googleAccessCache = null;
-  return json({ ok: true }, 200, cors);
-}
-
-function googlePage(title, line) {
-  const html = '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">' +
-    '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">' +
-    "<title>" + esc(title) + "</title></head>" +
-    '<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#000;color:#F2F2F2;font-family:system-ui,sans-serif;text-align:center;padding:1.5rem">' +
-    '<div><p style="letter-spacing:0.3em;font-size:0.7rem;color:#888">NOIR AU NOIR</p>' +
-    '<h1 style="font-weight:500;font-size:2rem;margin:0.6rem 0">' + esc(title) + "</h1>" +
-    '<p style="color:#aaa">' + esc(line) + "</p>" +
-    '<p><a href="https://noiraunoir.com/admin/" style="color:#F2F2F2">Back to the dashboard</a></p></div></body></html>';
-  return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
-}
-
-async function googleCallback(url, env) {
-  if (!env.DELIVERIES || !googleReady(env)) return googlePage("Not set up", "The relay has no Google app yet.");
-  const state = String(url.searchParams.get("state") || "");
-  const code = String(url.searchParams.get("code") || "");
-  if (url.searchParams.get("error")) return googlePage("Not connected", "Google said: " + url.searchParams.get("error"));
-  if (!TRANSFER_RE.test(state) || !code) return googlePage("Not connected", "That link is not one the dashboard made.");
-
-  // one use, fifteen minutes: a stolen or replayed link does nothing
-  const held = await readRecord(env, googleStateKey(state));
-  await env.DELIVERIES.delete(googleStateKey(state));
-  if (!held || Date.now() - Number(held.at) > 15 * 60000) {
-    return googlePage("Not connected", "That took too long. Press Connect in the dashboard again.");
-  }
-
-  const res = await fetch("https://oauth2.googleapis.com/token", {
+async function zoomToken(env) {
+  if (zoomCache && zoomCache.until > Date.now()) return zoomCache.token;
+  if (!zoomReady(env)) return "";
+  const res = await fetch("https://zoom.us/oauth/token?grant_type=account_credentials&account_id=" +
+    encodeURIComponent(String(env.ZOOM_ACCOUNT_ID).trim()), {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      code,
-      client_id: env.GOOGLE_CLIENT_ID,
-      client_secret: env.GOOGLE_CLIENT_SECRET,
-      redirect_uri: googleRedirect(env),
-      grant_type: "authorization_code"
-    })
-  });
-  const out = await res.json().catch(() => ({}));
-  if (!res.ok || !out.refresh_token) {
-    console.log("google token exchange failed:", res.status, JSON.stringify(out).slice(0, 300));
-    return googlePage("Not connected", "Google did not hand over the permission. Press Connect again.");
-  }
-
-  let email = "";
-  try {
-    const part = String(out.id_token || "").split(".")[1] || "";
-    email = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))).email || "";
-  } catch { /* the email is only for showing which account */ }
-
-  await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify({ refresh: out.refresh_token, email, at: new Date().toISOString() }));
-  googleAccessCache = { token: out.access_token, until: Date.now() + (Number(out.expires_in || 3600) - 120) * 1000 };
-  return googlePage("Connected", "Video calls booked from now on get a Google Meet link" + (email ? " on " + email : "") + ".");
-}
-
-async function googleAccess(env) {
-  if (googleAccessCache && googleAccessCache.until > Date.now()) return googleAccessCache.token;
-  if (!googleReady(env)) return "";
-  const held = await readRecord(env, GOOGLE_TOKEN);
-  if (!held || !held.refresh) return "";
-
-  const res = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: env.GOOGLE_CLIENT_ID,
-      client_secret: env.GOOGLE_CLIENT_SECRET,
-      refresh_token: held.refresh,
-      grant_type: "refresh_token"
-    })
+    headers: { Authorization: "Basic " + btoa(String(env.ZOOM_CLIENT_ID).trim() + ":" + String(env.ZOOM_CLIENT_SECRET).trim()) }
   });
   const out = await res.json().catch(() => ({}));
   if (!res.ok || !out.access_token) {
-    console.log("google refresh failed:", res.status, JSON.stringify(out).slice(0, 300));
-    // withdrawn or expired: say so once, then wait to be reconnected
-    if (out.error === "invalid_grant" && !held.broken) {
-      held.broken = true;
-      await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify(held));
-      await telegram(env, "<b>Google is disconnected</b>\nVideo calls are still booked, but without a Meet link. Reconnect in the dashboard, Agenda.");
-    }
-    return "";
+    throw new Error("Zoom refused the keys (" + res.status + (out.reason || out.error ? ": " + (out.reason || out.error) : "") + ")");
   }
-  if (held.broken) { delete held.broken; await env.DELIVERIES.put(GOOGLE_TOKEN, JSON.stringify(held)); }
-  googleAccessCache = { token: out.access_token, until: Date.now() + (Number(out.expires_in || 3600) - 120) * 1000 };
+  zoomCache = { token: out.access_token, until: Date.now() + (Number(out.expires_in || 3600) - 120) * 1000 };
   return out.access_token;
 }
 
-/* "2026-12-05", "14:30", 20 -> the wall-clock start and end, in Gent */
-function meetTimes(date, time, minutes) {
-  const start = new Date(date + "T" + (time || "09:00") + ":00Z");
-  const end = new Date(start.getTime() + (Number(minutes) || 20) * 60000);
-  const wall = (d) => d.toISOString().slice(0, 19);
-  return {
-    start: { dateTime: wall(start), timeZone: SHOOT_TZ },
-    end: { dateTime: wall(end), timeZone: SHOOT_TZ }
-  };
+// "2026-12-05", "14:30" -> the wall-clock start Zoom expects with a timezone
+const zoomStart = (date, time) => date + "T" + (time || "09:00") + ":00";
+
+async function zoomCall(env, method, path, body) {
+  const token = await zoomToken(env);
+  const res = await fetch("https://api.zoom.us/v2" + path, {
+    method,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error("Zoom " + method + " " + res.status + ": " + text.slice(0, 200));
+  return text ? JSON.parse(text) : {};
+}
+
+async function zoomMeeting(env, record) {
+  const m = await zoomCall(env, "POST", "/users/me/meetings", {
+    topic: "Call with Noir au Noir: " + record.name,
+    type: 2,
+    start_time: zoomStart(record.date, record.time),
+    timezone: SHOOT_TZ,
+    duration: Number(record.minutes) || 20,
+    agenda: record.note || "",
+    settings: {
+      // they may arrive a minute early; nobody should sit in a lobby
+      join_before_host: true,
+      jbh_time: 5,
+      waiting_room: false,
+      host_video: true,
+      participant_video: true
+    }
+  });
+  return { id: String(m.id), link: m.join_url || "" };
+}
+
+async function zoomStatus(env) {
+  if (!zoomReady(env)) return "off";
+  try { await zoomToken(env); return "ok"; } catch (err) { return String(err.message || err); }
+}
+
+function videoName(link) {
+  const host = (() => { try { return new URL(link).hostname; } catch { return ""; } })();
+  if (/(^|\.)zoom\.us$/.test(host)) return "Zoom";
+  if (host === "meet.google.com") return "Google Meet";
+  if (/(^|\.)whereby\.com$/.test(host)) return "Whereby";
+  if (/teams\.(microsoft|live)\.com$/.test(host)) return "Teams";
+  return "video call";
+}
+
+function callHow(record) {
+  if (record.via === "video") return record.meet ? " · " + videoName(record.meet) + ", link below" : " · video call, the link follows by email";
+  return record.phone ? " · I will call you on " + record.phone : "";
+}
+function callHowText(record) {
+  if (record.via === "video") return record.meet ? videoName(record.meet) + ": " + record.meet : "A video call. The link follows by email.";
+  return record.phone ? "I will call you on " + record.phone + "." : "";
+}
+
+async function videoLink(env) {
+  const held = await readRecord(env, VIDEO_KEY);
+  return held && held.link || "";
+}
+
+async function videoOffered(env, cors) {
+  if (!env.DELIVERIES) return json({ on: false }, 200, cors);
+  const link = await videoLink(env);
+  if (zoomReady(env)) return json({ on: true, name: "Zoom" }, 200, cors);
+  return json({ on: !!link, name: link ? videoName(link) : "" }, 200, cors);
+}
+
+async function readVideoLink(request, env, cors) {
+  const key = request.headers.get("X-Studio-Key") || "";
+  if (!key || !await mayWrite(env, key)) return json({ error: "no" }, 403, cors);
+  const link = await videoLink(env);
+  return json({ link, name: link ? videoName(link) : "", zoom: await zoomStatus(env) },
+    200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function saveVideoLink(request, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const key = request.headers.get("X-Studio-Key") || "";
+  if (!key) return json({ error: "no key" }, 401, cors);
+  if (!await mayWrite(env, key)) return json({ error: "that key cannot write to this studio" }, 403, cors);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  const link = String(body.link || "").trim();
+  if (!link) {
+    await env.DELIVERIES.delete(VIDEO_KEY);
+    return json({ ok: true, link: "" }, 200, cors);
+  }
+  let parsed;
+  try { parsed = new URL(link); } catch { return json({ error: "that is not a link" }, 400, cors); }
+  if (parsed.protocol !== "https:" || link.length > 300) return json({ error: "the link must start with https://" }, 400, cors);
+  await env.DELIVERIES.put(VIDEO_KEY, JSON.stringify({ link, at: new Date().toISOString() }));
+  return json({ ok: true, link, name: videoName(link) }, 200, cors);
 }
 
 async function saveBookingRecord(env, record) {
@@ -2533,67 +2486,47 @@ async function saveBookingRecord(env, record) {
 
 async function addMeet(env, record) {
   if (record.via !== "video") return;
-  try {
-    const token = await googleAccess(env);
-    if (!token) return;
-    const calendar = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
-    const res = await fetch(calendar + "?conferenceDataVersion=1&sendUpdates=none", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        summary: "Video call: " + record.name,
-        description: [record.email, record.phone, record.note ? "\u201c" + record.note + "\u201d" : "",
-          "Booked on noiraunoir.com/call"].filter(Boolean).join("\n"),
-        ...meetTimes(record.date, record.time, record.minutes),
-        conferenceData: { createRequest: { requestId: record.move || newTransferId(), conferenceSolutionKey: { type: "hangoutsMeet" } } }
-      })
-    });
-    let event = await res.json().catch(() => ({}));
-    if (!res.ok) { console.log("meet create failed:", res.status, JSON.stringify(event).slice(0, 300)); return; }
-
-    // Google sometimes finishes the Meet a moment after the event
-    for (let i = 0; i < 3 && !event.hangoutLink; i++) {
-      await new Promise((r) => setTimeout(r, 1200));
-      const again = await fetch(calendar + "/" + encodeURIComponent(event.id), { headers: { Authorization: "Bearer " + token } });
-      if (again.ok) event = await again.json();
+  if (zoomReady(env)) {
+    try {
+      const m = await zoomMeeting(env, record);
+      record.zoom = m.id;
+      record.meet = m.link;
+    } catch (err) {
+      console.log("zoom create failed:", String(err));
+      await telegram(env, "<b>Zoom did not make the meeting</b>\n" + esc(String(err.message || err)).slice(0, 300) +
+        "\nThe call is booked; it uses your fixed link if you set one.");
     }
-    record.gevent = event.id;
-    record.meet = event.hangoutLink || "";
+  }
+  try {
+    if (!record.meet) record.meet = await videoLink(env);
     await saveBookingRecord(env, record);
   } catch (err) {
-    console.log("meet error:", String(err));
+    console.log("video link error:", String(err));
   }
 }
 
+// the same meeting at its new time; a call without one gets one now
 async function moveMeet(env, record) {
   if (record.via !== "video") return;
-  if (!record.gevent) return addMeet(env, record);
+  if (!record.zoom) { if (!record.meet) return addMeet(env, record); return; }
   try {
-    const token = await googleAccess(env);
-    if (!token) return;
-    const res = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events/" +
-      encodeURIComponent(record.gevent) + "?sendUpdates=none", {
-      method: "PATCH",
-      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      body: JSON.stringify(meetTimes(record.date, record.time, record.minutes))
+    await zoomCall(env, "PATCH", "/meetings/" + encodeURIComponent(record.zoom), {
+      start_time: zoomStart(record.date, record.time),
+      timezone: SHOOT_TZ,
+      duration: Number(record.minutes) || 20
     });
-    if (!res.ok) console.log("meet move failed:", res.status, (await res.text()).slice(0, 300));
   } catch (err) {
-    console.log("meet move error:", String(err));
+    console.log("zoom move failed:", String(err));
+    await telegram(env, "<b>Zoom did not move the meeting</b> for " + esc(record.name) +
+      ". The link still works; change the time in Zoom if it matters.");
   }
 }
 
 async function dropMeet(env, record) {
   try {
-    const token = await googleAccess(env);
-    if (!token) return;
-    await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events/" +
-      encodeURIComponent(record.gevent) + "?sendUpdates=none", {
-      method: "DELETE",
-      headers: { Authorization: "Bearer " + token }
-    });
+    await zoomCall(env, "DELETE", "/meetings/" + encodeURIComponent(record.zoom));
   } catch (err) {
-    console.log("meet delete error:", String(err));
+    console.log("zoom delete failed:", String(err));
   }
 }
 
@@ -3597,7 +3530,7 @@ async function handleCall(request, env, ctx, cors) {
             });
           }
         }
-        if (record.gevent) ctx.waitUntil(dropMeet(env, record));
+        if (record.zoom) ctx.waitUntil(dropMeet(env, record));
       } catch { /* the booking still goes */ }
     }
 
@@ -3620,7 +3553,7 @@ async function confirmCall(env, record, movedFrom) {
     esc(record.name) + " · " + esc(record.email),
     record.phone ? "<b>" + esc(record.phone) + "</b>" : "",
     record.via === "video"
-      ? (record.meet ? "Video call: " + esc(record.meet) : "<b>Video call, but no Meet link was made.</b> Send them one by hand.")
+      ? (record.meet ? "Video call: " + esc(record.meet) : "<b>Video call, but no video link is set.</b> Send them one by hand, and add yours in Admin, Agenda.")
       : "",
     record.ref ? "Sent by a partner" : "",
     reelsLine(record),
@@ -3639,7 +3572,7 @@ async function confirmCall(env, record, movedFrom) {
     slug: "call",
     date: record.date,
     time: record.time,
-    location: video ? (record.meet || "Google Meet") : "",
+    location: video ? (record.meet || "Video call") : "",
     focus: video && record.meet ? "Join: " + record.meet : "A call with Noir au Noir",
     stamp: Date.now(),
     minutes: record.minutes || 20,
@@ -5261,8 +5194,8 @@ async function mailReminder(env, record) {
     headline: "We speak tomorrow",
     lead: (first ? esc(first) + ", a" : "A") +
       (video
-        ? " reminder that our call is tomorrow. It is a Google Meet: open the link a minute before, " +
-          "nothing to install, it works in the browser."
+        ? " reminder that our call is tomorrow. It is a video call (" + esc(videoName(record.meet)) + "): " +
+          "open the link a minute before."
         : " reminder that our call is tomorrow. I will ring you, so there is " +
           "nothing for you to join and nothing to prepare."),
     detail: {
