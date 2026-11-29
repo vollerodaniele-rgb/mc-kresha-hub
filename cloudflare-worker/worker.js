@@ -344,6 +344,7 @@ export default {
       if (url.pathname === "/code") return checkCode(url, env, cors);
       if (url.pathname === "/codes") return listCodes(request, url, env, cors);
       if (url.pathname === "/people") return listPeople(request, url, env, cors);
+      if (url.pathname === "/gear") return readGear(request, env, cors);
       if (url.pathname === "/key") return keyInfo(request, env, cors);
       if (url.pathname === "/calendar.ics") return serveCalendar(url, env, request, ctx);
       if (url.pathname === "/calendar/link") return calendarLink(request, env, cors, false);
@@ -422,6 +423,10 @@ export default {
 
     if (new URL(request.url).pathname === "/people/remove") {
       return removePerson(request, env, cors);
+    }
+
+    if (new URL(request.url).pathname === "/gear/save") {
+      return saveGear(request, env, cors);
     }
 
     let data;
@@ -2338,6 +2343,42 @@ async function removePerson(request, env, cors) {
   if (!/^[0-9a-f]{16}$/.test(id)) return json({ error: "unknown person" }, 400, cors);
   await env.DELIVERIES.delete(PEOPLE_PREFIX + id + ".json");
   return json({ ok: true }, 200, cors);
+}
+
+/* ============ GEAR ============ */
+/* The studio's gear, the kit each kind of shoot takes, and the packing
+   list of every shoot, as one record. One person edits it, so the whole
+   thing is read and saved at once and the last save wins. Private: it
+   needs the studio key both ways, because a list of cameras is also a
+   list of what is worth stealing. */
+const GEAR_KEY = "_gear/studio.json";
+const GEAR_MAX = 300000;
+
+async function readGear(request, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const key = request.headers.get("X-Studio-Key") || "";
+  if (!key) return json({ error: "no key" }, 401, cors);
+  if (!await mayWrite(env, key)) return json({ error: "that key cannot read this studio" }, 403, cors);
+  const gear = await readRecord(env, GEAR_KEY);
+  return json({ gear: gear || null }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function saveGear(request, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const key = request.headers.get("X-Studio-Key") || "";
+  if (!key) return json({ error: "no key" }, 401, cors);
+  if (!await mayWrite(env, key)) return json({ error: "that key cannot write to this studio" }, 403, cors);
+  const text = await request.text();
+  if (text.length > GEAR_MAX) return json({ error: "the gear list is too big" }, 413, cors);
+  let body;
+  try { body = JSON.parse(text); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  const gear = body && body.gear;
+  if (!gear || !Array.isArray(gear.items) || !Array.isArray(gear.shoots) || typeof gear.kits !== "object") {
+    return json({ error: "that is not a gear list" }, 400, cors);
+  }
+  gear.saved = new Date().toISOString();
+  await env.DELIVERIES.put(GEAR_KEY, JSON.stringify(gear));
+  return json({ ok: true, saved: gear.saved }, 200, cors);
 }
 
 /* ============ OFFER CODES ============ */
