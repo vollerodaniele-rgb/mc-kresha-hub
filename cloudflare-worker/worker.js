@@ -2824,6 +2824,7 @@ async function readSlots(env) {
    on working on one shape. */
 
 const HOURS_KEY = "_call/hours.json";
+const HOURS_STEP = 30; // minutes between the start times offered
 
 const HOURS_DEFAULT = {
   on: false,
@@ -2891,10 +2892,15 @@ function hoursToSlots(hours, booked) {
     const weekday = new Date(date + "T12:00:00Z").getUTCDay();
     if (!hours.days.includes(weekday)) continue;
 
-    for (let m = start; m + hours.minutes <= end && out.length < 400; m += hours.minutes) {
+    // starts on the hour and the half hour, whatever the call length;
+    // a start that would run into a booked call is not offered
+    const taken = booked.filter((b) => b.date === date)
+      .map((b) => [asMinutes(b.time), asMinutes(b.time) + (Number(b.minutes) || hours.minutes)]);
+    const first30 = Math.ceil(start / HOURS_STEP) * HOURS_STEP;
+    for (let m = first30; m + hours.minutes <= end && out.length < 400; m += HOURS_STEP) {
       const time = asClock(m);
       if (zonedToUtc(date, time, SHOOT_TZ) < earliest) continue;
-      if (booked.some((b) => b.id === slotId(date, time))) continue;
+      if (taken.some(([a, z]) => m < z && m + hours.minutes > a)) continue;
       out.push({ date, time });
     }
   }
