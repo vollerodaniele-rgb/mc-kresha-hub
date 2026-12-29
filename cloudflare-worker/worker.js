@@ -353,6 +353,9 @@ export default {
       if (url.pathname === "/people") return listPeople(request, url, env, cors);
       if (url.pathname === "/gear") return readGear(request, env, cors);
       if (url.pathname === "/desk") return readDesk(request, env, cors);
+      if (url.pathname === "/paper") return readPaper(url, env, cors);
+      if (url.pathname === "/papers") return listPapers(request, env, cors);
+      if (url.pathname === "/papers/signed") return readSigned(request, url, env, cors);
       if (url.pathname === "/notes") return readNotes(url, env, cors);
       if (url.pathname === "/call/video") return videoOffered(env, cors);
       if (url.pathname === "/video/link") return readVideoLink(request, env, cors);
@@ -428,6 +431,8 @@ export default {
       return handleDesk(request, env, cors);
     }
 
+    if (new URL(request.url).pathname === "/paper/sign") return signPaper(request, env, ctx, cors);
+    if (new URL(request.url).pathname.startsWith("/papers/")) return handlePaper(request, env, cors);
     if (new URL(request.url).pathname === "/intake") return takeIntake(request, env, ctx, cors);
     if (new URL(request.url).pathname === "/intake/file") return takeIntakeFile(request, env, cors);
 
@@ -2920,6 +2925,161 @@ async function takeIntakeFile(request, env, cors) {
   const who = ((await sent.json()).answers.find((a) => a.id === "naam") || {}).a || "";
   const told = await telegramFile(env, new Blob([bytes]), name, "From the intern form: " + who.slice(0, 100));
   return json({ ok: true, told }, 201, cors);
+}
+
+/* ============ PAPERWORK ============ */
+/* Releases and NDAs: he makes a form in the dashboard, people read and
+   sign it on noiraunoir.com/sign/#<id>. A form holds its own copy of the
+   text and never changes afterwards, and a signature is kept together
+   with exactly what was on the screen. What somebody signed is never
+   overwritten: the same signature sent twice is answered, not stored.
+
+   Names sit in the metadata of each file as well, so the list for the
+   dashboard is one read and not one per signature. */
+const PAPER_FORMS = "_paper/forms/";
+const PAPER_SIGNED = "_paper/signed/";
+const PAPER_ID = /^[A-Za-z0-9_-]{8,40}$/;
+const PAPER_KINDS = ["camera", "place", "nda"];
+const PAPER_PEOPLE = 300;
+const PAPER_INK = /^data:image\/png;base64,[A-Za-z0-9+/]{200,200000}={0,2}$/;
+
+const paperCut = (v, n) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, n);
+
+async function readPaper(url, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const id = String(url.searchParams.get("id") || "");
+  const form = PAPER_ID.test(id) && await readRecord(env, PAPER_FORMS + id + ".json");
+  if (!form) return json({ error: "unknown form" }, 404, cors);
+  if (form.closed) return json({ error: "closed" }, 410, cors);
+  const { shoot, ...open } = form;
+  return json({ form: open }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function signPaper(request, env, ctx, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const text = await request.text();
+  if (text.length > 450000) return json({ error: "too long" }, 413, cors);
+  let body;
+  try { body = JSON.parse(text); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || typeof body !== "object") return json({ error: "invalid JSON" }, 400, cors);
+  if (body.website) return json({ ok: true }, 201, cors);
+
+  const formId = String(body.form || ""), id = String(body.id || "");
+  if (!PAPER_ID.test(formId) || !PAPER_ID.test(id)) return json({ error: "unknown form" }, 404, cors);
+  const form = await readRecord(env, PAPER_FORMS + formId + ".json");
+  if (!form) return json({ error: "unknown form" }, 404, cors);
+
+  const key = PAPER_SIGNED + formId + "/" + id + ".json";
+  const before = await readRecord(env, key);
+  if (before) return json({ ok: true, at: before.at }, 200, cors);
+  if (form.closed) return json({ error: "closed" }, 410, cors);
+
+  const p = body.person && typeof body.person === "object" ? body.person : {};
+  const person = { name: paperCut(p.name, 80), role: paperCut(p.role, 60), company: paperCut(p.company, 80), email: paperCut(p.email, 120), phone: paperCut(p.phone, 30) };
+  const adult = body.adult === true;
+  const guardian = paperCut(body.guardian, 80);
+  if (person.name.length < 2 || !person.role) return json({ error: "a name and a role are needed" }, 400, cors);
+  if (!person.email && !person.phone) return json({ error: "an email or phone number is needed" }, 400, cors);
+  if (body.agree !== true || !PAPER_INK.test(String(body.ink || ""))) return json({ error: "a signature is needed" }, 400, cors);
+  if (!adult && (form.kind !== "camera" || guardian.length < 2 || !PAPER_INK.test(String(body.guardianInk || "")))) return json({ error: "a parent or guardian has to sign too" }, 400, cors);
+
+  const have = await env.DELIVERIES.list({ prefix: PAPER_SIGNED + formId + "/", limit: PAPER_PEOPLE });
+  if (have.objects.length >= PAPER_PEOPLE) return json({ error: "this form is full" }, 409, cors);
+
+  const { shoot, closed, saved, ...shown } = form;
+  const record = {
+    id, form: shown, person, adult, guardian: adult ? "" : guardian,
+    ink: body.ink, guardianInk: adult ? "" : body.guardianInk,
+    at: new Date().toISOString(), device: describeDevice(request.headers.get("User-Agent") || "")
+  };
+  await env.DELIVERIES.put(key, JSON.stringify(record), {
+    customMetadata: { who: encodeURIComponent(JSON.stringify([person.name, person.role, record.at, adult ? 1 : 0])) }
+  });
+  ctx.waitUntil(groupedPing(env, "paper-" + formId, "Signed: " + form.title, person.name + ", " + person.role + (adult ? "" : " (under 18, " + guardian + " signed too)") + (form.project ? "\n" + form.project : ""))
+    .catch((err) => console.log("could not tell a signature:", String(err))));
+  return json({ ok: true, at: record.at }, 201, cors);
+}
+
+async function listPapers(request, env, cors) {
+  const no = await deskRefuses(request, env, cors);
+  if (no) return no;
+  const forms = (await readMany(env, PAPER_FORMS)).map(({ text, points, ...f }) => ({ ...f, signed: [] }));
+  const byId = new Map(forms.map((f) => [f.id, f]));
+  let cursor;
+  for (let page = 0; page < 5; page++) {
+    const got = await env.DELIVERIES.list({ prefix: PAPER_SIGNED, include: ["customMetadata"], cursor });
+    for (const o of got.objects) {
+      const [form, file] = o.key.slice(PAPER_SIGNED.length).split("/");
+      let who = [];
+      try { who = JSON.parse(decodeURIComponent(o.customMetadata.who)); } catch { /* shown without a name rather than lost */ }
+      if (byId.has(form)) byId.get(form).signed.push({ id: file.slice(0, -5), name: who[0] || "Name unknown", role: who[1] || "", at: who[2] || "", adult: who[3] !== 0 });
+    }
+    if (!got.truncated) break;
+    cursor = got.cursor;
+  }
+  for (const f of forms) f.signed.sort((a, b) => b.at.localeCompare(a.at));
+  forms.sort((a, b) => String(b.made).localeCompare(String(a.made)));
+  return json({ forms }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+// the whole signed document, for him only
+async function readSigned(request, url, env, cors) {
+  const no = await deskRefuses(request, env, cors);
+  if (no) return no;
+  const form = String(url.searchParams.get("form") || ""), id = String(url.searchParams.get("id") || "");
+  const record = PAPER_ID.test(form) && PAPER_ID.test(id) && await readRecord(env, PAPER_SIGNED + form + "/" + id + ".json");
+  return record ? json({ record }, 200, { ...cors, "Cache-Control": "no-store" }) : json({ error: "unknown signature" }, 404, cors);
+}
+
+async function handlePaper(request, env, cors) {
+  const no = await deskRefuses(request, env, cors);
+  if (no) return no;
+  const action = new URL(request.url).pathname.slice("/papers/".length);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || typeof body !== "object") return json({ error: "invalid JSON" }, 400, cors);
+
+  if (action === "new") {
+    const text = String(body.text || "").trim();
+    const title = paperCut(body.title, 120), company = paperCut(body.company, 100);
+    if (!PAPER_KINDS.includes(body.kind) || !title || !company || text.length < 500 || text.length > 60000) return json({ error: "this form is not complete" }, 400, cors);
+    const form = {
+      id: newTransferId(), kind: body.kind, title, company, text,
+      address: paperCut(body.address, 160), by: paperCut(body.by, 80), law: paperCut(body.law, 20),
+      project: paperCut(body.project, 120), place: paperCut(body.place, 200), date: paperCut(body.date, 60),
+      areas: paperCut(body.areas, 300), fee: paperCut(body.fee, 120), shoot: paperCut(body.shoot, 90),
+      points: (Array.isArray(body.points) ? body.points : []).slice(0, 6).map((x) => paperCut(x, 300)),
+      made: new Date().toISOString(), closed: false
+    };
+    await env.DELIVERIES.put(PAPER_FORMS + form.id + ".json", JSON.stringify(form));
+    const { text: long, points, ...short } = form;
+    return json({ ok: true, form: { ...short, signed: [] } }, 201, cors);
+  }
+
+  const id = String(body.id || "");
+  const at = PAPER_FORMS + id + ".json";
+  const form = PAPER_ID.test(id) && await readRecord(env, at);
+  if (!form) return json({ error: "unknown form" }, 404, cors);
+
+  if (action === "close") {
+    form.closed = body.closed !== false;
+    await env.DELIVERIES.put(at, JSON.stringify(form));
+    return json({ ok: true }, 200, cors);
+  }
+  // one signature, for when somebody asks to be removed or it was a test
+  if (action === "drop") {
+    const sign = String(body.sign || "");
+    if (!PAPER_ID.test(sign)) return json({ error: "unknown signature" }, 400, cors);
+    await env.DELIVERIES.delete(PAPER_SIGNED + id + "/" + sign + ".json");
+    return json({ ok: true }, 200, cors);
+  }
+  if (action === "remove") {
+    const signed = await env.DELIVERIES.list({ prefix: PAPER_SIGNED + id + "/", limit: 1 });
+    if (signed.objects.length) return json({ error: "people signed this form, close it instead" }, 409, cors);
+    await env.DELIVERIES.delete(at);
+    return json({ ok: true }, 200, cors);
+  }
+  return json({ error: "unknown action" }, 404, cors);
 }
 
 /* ============ OFFER CODES ============ */
