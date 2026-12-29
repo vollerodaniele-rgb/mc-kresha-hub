@@ -257,6 +257,7 @@ export default {
        UTC, exactly as when they had schedules of their own. */
     ctx.waitUntil(watchDeploys(env));
     ctx.waitUntil(watchUsage(env));
+    ctx.waitUntil(retellIntake(env).catch((err) => console.log("intake retry failed:", String(err))));
     const hour = fired.getUTCHours();
     if (fired.getUTCMinutes() >= 10) return;
 
@@ -426,6 +427,9 @@ export default {
     if (new URL(request.url).pathname.startsWith("/desk/")) {
       return handleDesk(request, env, cors);
     }
+
+    if (new URL(request.url).pathname === "/intake") return takeIntake(request, env, ctx, cors);
+    if (new URL(request.url).pathname === "/intake/file") return takeIntakeFile(request, env, cors);
 
     if (new URL(request.url).pathname === "/note") {
       return takeNote(request, env, ctx, cors);
@@ -2804,6 +2808,118 @@ async function takeNote(request, env, ctx, cors) {
   ctx.waitUntil(groupedPing(env, "note-" + client, "Changes asked by " + client.toUpperCase(), name + " at " + clock + "\n" + text)
     .catch((err) => console.log("could not ping a note:", String(err))));
   return json({ ok: true }, 201, cors);
+}
+
+/* ============ THE INTERN'S QUESTIONNAIRE ============ */
+/* noiraunoir.com/stage/#<key>. The link carries a key and only its hash
+   is kept here, so the source gives nothing away and nobody without the
+   link can send anything. Answers are stored first and told second: a
+   Telegram that is down costs a delay, never the answers. */
+const INTAKE_HASH = "a37c164ecfa8906ff80c0f6e9a430ce1ec1e899d48bf962d34b44a68cb459e0f";
+const INTAKE_PREFIX = "_intake/";
+const INTAKE_UNTOLD = INTAKE_PREFIX + "untold.json";
+const INTAKE_ID = /^[a-z0-9]{12,24}$/;
+const INTAKE_FILE = /\.(pdf|docx?|pptx?|xlsx?|jpe?g|png|webp)$/i;
+const INTAKE_FILE_MAX = 15 * 1024 * 1024;
+const INTAKE_FILES = 8;
+
+async function intakeKeyOk(key) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(key || "")));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("") === INTAKE_HASH;
+}
+
+async function takeIntake(request, env, ctx, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  if (Number(request.headers.get("Content-Length") || 0) > 200000) return json({ error: "too long" }, 413, cors);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || typeof body !== "object") return json({ error: "invalid JSON" }, 400, cors);
+  if (!await intakeKeyOk(body.key)) return json({ error: "unknown link" }, 403, cors);
+
+  const id = String(body.id || "");
+  const answers = (Array.isArray(body.answers) ? body.answers : []).slice(0, 120).map((a) => ({
+    id: String((a && a.id) || "").slice(0, 40),
+    part: String((a && a.part) || "").slice(0, 80),
+    q: String((a && a.q) || "").slice(0, 300),
+    a: String((a && a.a) || "").trim().slice(0, 4000)
+  })).filter((a) => a.id && a.q);
+  const get = (k) => (answers.find((a) => a.id === k) || {}).a || "";
+  if (!INTAKE_ID.test(id) || !get("naam")) return json({ error: "a name is needed" }, 400, cors);
+
+  const key = INTAKE_PREFIX + id + ".json";
+  const again = !!await env.DELIVERIES.head(key);
+  const record = { id, sent: new Date().toISOString(), again, answers };
+  await env.DELIVERIES.put(key, JSON.stringify(record));
+  ctx.waitUntil((async () => {
+    if (!await tellIntake(env, record)) await env.DELIVERIES.put(INTAKE_UNTOLD, JSON.stringify({ id, tries: 1 }));
+  })().catch((err) => console.log("could not tell an intake:", String(err))));
+  return json({ ok: true }, 201, cors);
+}
+
+/* The short version to read on a phone, then everything as one file. */
+async function tellIntake(env, record) {
+  const get = (k) => (record.answers.find((a) => a.id === k) || {}).a || "";
+  const open = record.answers.filter((a) => !a.a);
+  const line = (label, k) => get(k) ? "\n<b>" + label + ":</b> " + esc(get(k).slice(0, 350)) : "";
+  const ok = await telegram(env, "<b>" + (record.again ? "Intern form, new version" : "Intern form filled in") + "</b>\n" + esc(get("naam").slice(0, 100)) +
+    line("School", "school") + line("Starts", "start") + line("Days a week", "dagen") + line("Main goal", "hoofddoel") + line("First idea", "idee1") + line("Budget", "budget") +
+    "\n\n" + (record.answers.length - open.length) + " of " + record.answers.length + " questions answered. Everything is in the file below.");
+  if (!ok) return false;
+
+  let text = "# Stage bij Noir au Noir: " + get("naam") + "\nVerstuurd: " + record.sent + "\n", part = "";
+  for (const a of record.answers) {
+    if (a.part !== part) { part = a.part; text += "\n\n## " + part + "\n"; }
+    text += "\n**" + a.q + "** [" + a.id + "]\n" + (a.a || "(niet ingevuld)") + "\n";
+  }
+  return telegramFile(env, new Blob([text], { type: "text/markdown" }), "stage-" + (safeName(get("naam").replace(/\s+/g, "-")) || "antwoorden").slice(0, 40) + ".md", "");
+}
+
+async function telegramFile(env, blob, name, caption) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  try {
+    const form = new FormData();
+    form.set("chat_id", env.TELEGRAM_CHAT_ID);
+    if (caption) form.set("caption", caption);
+    form.set("document", blob, name);
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`, { method: "POST", body: form });
+    if (!res.ok) console.log("telegram file failed:", res.status, await res.text());
+    return res.ok;
+  } catch (err) {
+    console.log("telegram file error:", String(err));
+    return false;
+  }
+}
+
+/* Runs with the ten minute clock while something is still untold. */
+async function retellIntake(env) {
+  const found = env.DELIVERIES && await env.DELIVERIES.get(INTAKE_UNTOLD);
+  if (!found) return;
+  const { id, tries } = await found.json();
+  const kept = INTAKE_ID.test(id) && await env.DELIVERIES.get(INTAKE_PREFIX + id + ".json");
+  if (!kept || await tellIntake(env, await kept.json()) || tries >= 100) await env.DELIVERIES.delete(INTAKE_UNTOLD);
+  else await env.DELIVERIES.put(INTAKE_UNTOLD, JSON.stringify({ id, tries: tries + 1 }));
+}
+
+/* One file, sent after the answers: kept, and passed on to Telegram. */
+async function takeIntakeFile(request, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const q = new URL(request.url).searchParams;
+  if (!await intakeKeyOk(q.get("key"))) return json({ error: "unknown link" }, 403, cors);
+  const id = String(q.get("id") || ""), name = safeName(q.get("name"));
+  if (!INTAKE_ID.test(id) || !name || !INTAKE_FILE.test(name)) return json({ error: "this kind of file is not accepted" }, 400, cors);
+  if (Number(request.headers.get("Content-Length") || 0) > INTAKE_FILE_MAX) return json({ error: "too big" }, 413, cors);
+  const sent = await env.DELIVERIES.get(INTAKE_PREFIX + id + ".json");
+  if (!sent) return json({ error: "send the answers first" }, 409, cors);
+
+  const folder = INTAKE_PREFIX + "files/" + id + "/";
+  const have = await env.DELIVERIES.list({ prefix: folder, limit: INTAKE_FILES + 1 });
+  if (have.objects.length >= INTAKE_FILES && !have.objects.some((o) => o.key === folder + name)) return json({ error: "too many files" }, 409, cors);
+  const bytes = await request.arrayBuffer();
+  if (!bytes.byteLength || bytes.byteLength > INTAKE_FILE_MAX) return json({ error: "too big" }, 413, cors);
+  await env.DELIVERIES.put(folder + name, bytes);
+  const who = ((await sent.json()).answers.find((a) => a.id === "naam") || {}).a || "";
+  const told = await telegramFile(env, new Blob([bytes]), name, "From the intern form: " + who.slice(0, 100));
+  return json({ ok: true, told }, 201, cors);
 }
 
 /* ============ OFFER CODES ============ */
