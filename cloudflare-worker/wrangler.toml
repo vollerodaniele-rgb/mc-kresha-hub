@@ -4,10 +4,10 @@ compatibility_date = "2026-08-01"
 workers_dev = true
 
 # One schedule, every ten minutes. The deploy watch and the usage meter
-# run each time. The daily jobs run in the first ten minutes of 05, 06
-# and 07 UTC: the morning brief on whichever of 06 and 07 is 08:00 in
-# Gent (crons are UTC, so this holds across the clock change), the health
-# check on the other two. See scheduled() in worker.js.
+# run each time. The morning brief goes out at 08:00 in the zone his call
+# hours are set to. The other daily jobs run in the first ten minutes of
+# 05, 06 and 07 UTC: the call reminders on whichever of 06 and 07 is 08:00
+# in Gent, the health check on the other two. See scheduled() in worker.js.
 [triggers]
 crons = ["*/10 * * * *"]
 

@@ -258,18 +258,22 @@ export default {
     ctx.waitUntil(watchDeploys(env));
     ctx.waitUntil(watchUsage(env));
     const hour = fired.getUTCHours();
-    if (fired.getUTCMinutes() >= 10 || hour < 5 || hour > 7) return;
+    if (fired.getUTCMinutes() >= 10) return;
 
-    /* Crons are UTC and Gent is not, so the brief fires on two of them
-       and only speaks on the one where it is actually eight o'clock
+    /* The brief goes out at eight where HE is: the zone his call hours
+       are set to, so a stretch abroad moves it along with him. */
+    ctx.waitUntil((async () => {
+      const tz = await callTz(env).catch(() => SHOOT_TZ);
+      if (hourThere(tz) === 8) await morningBrief(env, weekdayThere(tz) === "Mon", tz);
+    })());
+
+    if (hour < 5 || hour > 7) return;
+
+    /* Crons are UTC and Gent is not, so the reminders fire on two of
+       them and only go out on the one where it is actually eight o'clock
        there. That is 06:00 UTC in summer and 07:00 in winter, and it
        stays right across the changeover without anybody editing it. */
     if (hourThere(SHOOT_TZ) === 8) {
-      /* Two separate jobs on the same firing. Kept apart so a failure
-         in one cannot swallow the other: he still gets his brief if a
-         reminder cannot be sent, and they still get their reminder if
-         GitHub is down and the brief cannot be built. */
-      ctx.waitUntil(morningBrief(env, fired.getUTCDay() === 1));
       ctx.waitUntil(remindTomorrow(env));
       return;
     }
@@ -347,6 +351,8 @@ export default {
       if (url.pathname === "/codes") return listCodes(request, url, env, cors);
       if (url.pathname === "/people") return listPeople(request, url, env, cors);
       if (url.pathname === "/gear") return readGear(request, env, cors);
+      if (url.pathname === "/desk") return readDesk(request, env, cors);
+      if (url.pathname === "/notes") return readNotes(url, env, cors);
       if (url.pathname === "/call/video") return videoOffered(env, cors);
       if (url.pathname === "/video/link") return readVideoLink(request, env, cors);
       if (url.pathname === "/key") return keyInfo(request, env, cors);
@@ -414,7 +420,15 @@ export default {
     }
 
     if (new URL(request.url).pathname.startsWith("/call/")) {
-      return handleCall(request, env, ctx, cors);
+      return watchedCall(request, env, ctx, cors);
+    }
+
+    if (new URL(request.url).pathname.startsWith("/desk/")) {
+      return handleDesk(request, env, cors);
+    }
+
+    if (new URL(request.url).pathname === "/note") {
+      return takeNote(request, env, ctx, cors);
     }
 
     if (new URL(request.url).pathname.startsWith("/ref/")) {
@@ -2572,6 +2586,224 @@ async function saveGear(request, env, cors) {
   gear.saved = new Date().toISOString();
   await env.DELIVERIES.put(GEAR_KEY, JSON.stringify(gear));
   return json({ ok: true, saved: gear.saved }, 200, cors);
+}
+
+/* ============ THE DESK ============ */
+/* What the control room keeps about his own work: the people he is
+   trying to win (leads) and the sheet for each shoot day (days). One
+   object per record, so two devices saving at once cannot undo each
+   other. Behind the studio key both ways: these are names and numbers. */
+const DESK_KINDS = { lead: "_desk/leads/", day: "_desk/days/" };
+const DESK_ID = /^[A-Za-z0-9_-]{4,80}$/;
+const DESK_MAX = 20000;
+const NOTE_PREFIX = "_notes/";
+const REFUSED_KEY = "_desk/refused.json";
+
+// like readAllRecords, but all at once: this answers a page he is waiting for
+async function readMany(env, prefix) {
+  const listed = await env.DELIVERIES.list({ prefix, limit: 800 });
+  const got = await Promise.all(listed.objects.map((o) => readRecord(env, o.key)));
+  return got.filter(Boolean);
+}
+
+async function deskRefuses(request, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const key = request.headers.get("X-Studio-Key") || "";
+  if (!key) return json({ error: "no key" }, 401, cors);
+  if (!await mayWrite(env, key)) return json({ error: "that key cannot open this studio" }, 403, cors);
+  return null;
+}
+
+async function readDesk(request, env, cors) {
+  const no = await deskRefuses(request, env, cors);
+  if (no) return no;
+  const [leads, days, notes, refused, proposals] = await Promise.all([
+    readMany(env, DESK_KINDS.lead),
+    readMany(env, DESK_KINDS.day),
+    readMany(env, NOTE_PREFIX),
+    readRecord(env, REFUSED_KEY),
+    proposalState(env, true)
+  ]);
+  return json({
+    leads, days,
+    notes: notes.sort((a, b) => String(b.made).localeCompare(String(a.made))),
+    refused: (refused && refused.list) || [],
+    proposals
+  }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function handleDesk(request, env, cors) {
+  const no = await deskRefuses(request, env, cors);
+  if (no) return no;
+
+  const action = new URL(request.url).pathname.slice("/desk/".length);
+  const text = await request.text();
+  if (text.length > DESK_MAX) return json({ error: "that is too long to keep" }, 413, cors);
+  let body;
+  try { body = JSON.parse(text); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || typeof body !== "object") return json({ error: "invalid JSON" }, 400, cors);
+
+  if (action === "save" || action === "remove") {
+    const folder = Object.hasOwn(DESK_KINDS, body.kind) ? DESK_KINDS[body.kind] : "";
+    const id = String((body.record && body.record.id) || body.id || "");
+    if (!folder || !DESK_ID.test(id)) return json({ error: "unknown record" }, 400, cors);
+    if (action === "remove") {
+      await env.DELIVERIES.delete(folder + id + ".json");
+      return json({ ok: true }, 200, cors);
+    }
+    if (!body.record || typeof body.record !== "object") return json({ error: "nothing to save" }, 400, cors);
+    const record = { ...body.record, id, saved: new Date().toISOString() };
+    await env.DELIVERIES.put(folder + id + ".json", JSON.stringify(record));
+    return json({ ok: true, record }, 200, cors);
+  }
+
+  if (action === "note") {
+    const client = String(body.client || "");
+    const id = String(body.id || "");
+    if (!CLIENT_RE.test(client) || !DESK_ID.test(id)) return json({ error: "unknown note" }, 400, cors);
+    const at = NOTE_PREFIX + client + "/" + id + ".json";
+    if (body.remove) { await env.DELIVERIES.delete(at); return json({ ok: true }, 200, cors); }
+    const note = await readRecord(env, at);
+    if (!note) return json({ error: "gone" }, 404, cors);
+    note.done = !!body.done;
+    await env.DELIVERIES.put(at, JSON.stringify(note));
+    return json({ ok: true }, 200, cors);
+  }
+
+  if (action === "refused") {
+    const kept = (await readRecord(env, REFUSED_KEY)) || { list: [] };
+    kept.list = (kept.list || []).filter((r) => r.id !== String(body.id || ""));
+    await env.DELIVERIES.put(REFUSED_KEY, JSON.stringify(kept));
+    return json({ ok: true }, 200, cors);
+  }
+
+  return json({ error: "unknown action" }, 404, cors);
+}
+
+/* Several things in a row from one place become one Telegram message,
+   edited as they arrive, instead of a buzz for each. */
+async function groupedPing(env, name, head, line, onlyIfFresh) {
+  const key = "_desk/ping/" + name + ".json";
+  const was = await readRecord(env, key);
+  const fresh = !!(was && was.msg && Date.now() - Date.parse(was.last || 0) < 10 * 60 * 1000);
+  if (onlyIfFresh && !fresh) return;
+  const lines = (fresh ? was.lines || [] : []).concat(line).slice(-20);
+  const text = "<b>" + esc(head) + "</b>\n\n" + lines.map(esc).join("\n\n");
+  let msg = fresh ? was.msg : 0;
+  if (msg && !await telegramEdit(env, msg, text)) msg = 0;
+  if (!msg) msg = await telegramSend(env, text);
+  await env.DELIVERIES.put(key, JSON.stringify({ msg, last: new Date().toISOString(), lines }));
+}
+
+/* ============ SOMEBODY COULD NOT BOOK ============ */
+/* From 29 Nov to 29 Dec 2026 everybody in Belgium was refused by the
+   booking page and nothing said so. Now a refusal is written down and
+   sent to Telegram, with whatever they typed, so he can ring them. When
+   the same address gets through afterwards it is marked as solved. */
+async function watchedCall(request, env, ctx, cors) {
+  const action = new URL(request.url).pathname.slice("/call/".length);
+  if (!["book", "move", "back"].includes(action)) return handleCall(request, env, ctx, cors);
+
+  const copy = request.clone();
+  let res;
+  try {
+    res = await handleCall(request, env, ctx, cors);
+  } catch (err) {
+    console.log("booking broke:", String(err));
+    res = json({ error: "something broke on our side" }, 500, cors);
+  }
+  const answer = res.clone();
+  ctx.waitUntil((async () => {
+    try {
+      const body = await copy.json().catch(() => null);
+      if (body && !body.website) await noteBooking(env, action, body, answer);
+    } catch (err) { console.log("could not note a booking:", String(err)); }
+  })());
+  return res;
+}
+
+async function noteBooking(env, action, body, answer) {
+  if (!env.DELIVERIES) return;
+  const kept = (await readRecord(env, REFUSED_KEY)) || { list: [] };
+  const list = kept.list || [];
+  const cut = (v, n) => String(v || "").replace(/\s+/g, " ").trim().slice(0, n);
+  const email = cut(body.email, 120).toLowerCase();
+
+  if (answer.ok) {
+    const mine = email ? list.filter((r) => r.email === email && !r.solved) : [];
+    if (!mine.length) return;
+    for (const r of mine) r.solved = true;
+    await env.DELIVERIES.put(REFUSED_KEY, JSON.stringify({ list }));
+    await groupedPing(env, "refused", "Could not book a call", (mine[0].name || email) + " got through after all.", true);
+    return;
+  }
+
+  let error = "";
+  try { error = cut((await answer.json()).error, 120); } catch { /* the status says enough */ }
+  const row = {
+    id: newTransferId(), at: new Date().toISOString(), action, status: answer.status, error,
+    name: cut(body.name, 60), email, phone: cut(body.phone, 30),
+    date: cut(body.date, 10), time: cut(body.time, 5), tz: guestZone(body.guestTz)
+  };
+  // a move carries only its secret, and a dead link is not a lost booking
+  if (action === "move" && answer.status === 404) return;
+
+  await env.DELIVERIES.put(REFUSED_KEY, JSON.stringify({ list: [row, ...list].slice(0, 50) }));
+  await groupedPing(env, "refused", "Could not book a call", [
+    row.name || (action === "move" ? "Somebody moving their call" : "Somebody"),
+    [row.phone, row.email].filter(Boolean).join(", "),
+    [row.date, row.time].filter(Boolean).join(" ") + (row.tz ? " (they are in " + tzLabel(row.tz) + ")" : ""),
+    "Reason: " + (error || "error " + answer.status)
+  ].filter((x) => x.trim()).join("\n"));
+}
+
+/* ============ NOTES ON A FILM ============ */
+/* A client watches a delivered film on their page, stops it, and writes
+   what should change at that moment. Open like the delivery itself:
+   whoever can watch the film can write about it. It only lands on a
+   file that exists, and a client can never fill the store. */
+const NOTES_PER_CLIENT = 200;
+
+async function readNotes(url, env, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  const client = String(url.searchParams.get("client") || "").toLowerCase();
+  const month = String(url.searchParams.get("month") || "");
+  const name = safeName(url.searchParams.get("name"));
+  if (!CLIENT_RE.test(client) || !MONTH_RE.test(month) || !name) return json({ error: "unknown film" }, 400, cors);
+  const notes = (await readMany(env, NOTE_PREFIX + client + "/"))
+    .filter((n) => n.month === month && n.name === name)
+    .sort((a, b) => a.at - b.at)
+    .map((n) => ({ at: n.at, text: n.text, done: !!n.done }));
+  return json({ notes }, 200, { ...cors, "Cache-Control": "no-store" });
+}
+
+async function takeNote(request, env, ctx, cors) {
+  if (!env.DELIVERIES) return json({ error: "storage is not connected" }, 503, cors);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || typeof body !== "object") return json({ error: "invalid JSON" }, 400, cors);
+  if (body.website) return json({ ok: true }, 201, cors);
+
+  const client = String(body.client || "").toLowerCase();
+  const month = String(body.month || "");
+  const name = safeName(body.name);
+  const text = String(body.text || "").trim().slice(0, 500);
+  const at = Math.max(0, Math.min(36000, Math.round(Number(body.at) || 0)));
+  if (!CLIENT_RE.test(client) || !MONTH_RE.test(month) || !name) return json({ error: "unknown film" }, 400, cors);
+  if (!text) return json({ error: "write what should change" }, 400, cors);
+  // the example portal shows how it works and keeps nothing
+  if (DEMO_CLIENTS.includes(client)) return json({ ok: true }, 201, cors);
+
+  if (!await env.DELIVERIES.head(deliveryKey(client, month, name))) return json({ error: "unknown film" }, 404, cors);
+  const have = await env.DELIVERIES.list({ prefix: NOTE_PREFIX + client + "/", limit: NOTES_PER_CLIENT });
+  if (have.objects.length >= NOTES_PER_CLIENT) return json({ error: "too many notes, mail us instead" }, 409, cors);
+
+  const note = { id: newTransferId(), client, month, name, at, text, done: false, made: new Date().toISOString() };
+  await env.DELIVERIES.put(NOTE_PREFIX + client + "/" + note.id + ".json", JSON.stringify(note));
+  const clock = Math.floor(at / 60) + ":" + String(at % 60).padStart(2, "0");
+  ctx.waitUntil(groupedPing(env, "note-" + client, "Changes asked by " + client.toUpperCase(), name + " at " + clock + "\n" + text)
+    .catch((err) => console.log("could not ping a note:", String(err))));
+  return json({ ok: true }, 201, cors);
 }
 
 /* ============ OFFER CODES ============ */
@@ -4955,6 +5187,8 @@ function hourThere(tz) {
   }).format(new Date(Date.now())));
 }
 
+const weekdayThere = (tz) => new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "short" }).format(new Date());
+
 /* Every client's plan, read the same way the dashboard reads them, so
    the brief can never disagree with what a client is being shown. */
 async function clientPlans(env) {
@@ -4993,7 +5227,7 @@ async function clientPlans(env) {
 
 /* Which proposals have been opened, and which of those were accepted.
    Both are already recorded as issues, so this only has to read. */
-async function proposalState(env) {
+async function proposalState(env, withAccepted) {
   const headers = {
     "Authorization": "Bearer " + env.GITHUB_TOKEN,
     "Accept": "application/vnd.github+json",
@@ -5021,10 +5255,12 @@ async function proposalState(env) {
       const slug = (issue.labels || [])
         .map((l) => String(l.name || l))
         .find((n) => n.startsWith("proposal:"));
-      if (!slug || taken.has(slug)) continue;
+      if (!slug || (taken.has(slug) && !withAccepted)) continue;
 
       const body = issue.body || "";
       out.push({
+        slug,
+        accepted: taken.has(slug),
         brand: String(issue.title || "").replace(/^Seen:\s*/, ""),
         opens: Number((body.match(/Opened (\d+) time/) || [])[1] || 0),
         lastOpen: (body.match(/Last on (\S+)/) || [])[1] || ""
@@ -5100,10 +5336,10 @@ async function goingQuiet(env, plans, today, monday) {
   return out;
 }
 
-async function morningBrief(env, sayNothing) {
+async function morningBrief(env, sayNothing, tz = SHOOT_TZ) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
 
-  const today = todayThere(SHOOT_TZ);
+  const today = todayThere(tz);
   const soon = addDays(today, 3);
   const lines = [];
 
@@ -5155,8 +5391,30 @@ async function morningBrief(env, sayNothing) {
     }
   }
 
+  const leads = env.DELIVERIES ? await readMany(env, DESK_KINDS.lead) : [];
+  const onBoard = new Set();
+  for (const l of leads) {
+    if (l.stage === "won" || l.stage === "lost") continue;
+    if (!l.next || l.next > today) continue;
+    if (l.proposal) onBoard.add("proposal:" + l.proposal);
+    waiting.push("Follow up with " + l.name + (l.stage === "proposal" ? ": proposal sent" : l.stage === "idea" ? ": idea sent" : "") +
+      (l.sent ? " " + prettyDate(l.sent) : "") + (l.phone ? ", " + l.phone : ""));
+  }
+
+  if (env.DELIVERIES) {
+    const open = {};
+    for (const n of await readMany(env, NOTE_PREFIX)) if (!n.done) open[n.client] = (open[n.client] || 0) + 1;
+    for (const [client, n] of Object.entries(open)) {
+      waiting.push(client.toUpperCase() + " asked for " + n + " change" + (n === 1 ? "" : "s") + " to their films");
+    }
+    const stuck = ((await readRecord(env, REFUSED_KEY)) || {}).list || [];
+    for (const r of stuck) {
+      if (!r.solved) waiting.push((r.name || "Somebody") + " tried to book and could not" + (r.phone || r.email ? ", " + (r.phone || r.email) : ""));
+    }
+  }
+
   for (const p of await proposalState(env)) {
-    if (!p.opens) continue;
+    if (!p.opens || onBoard.has(p.slug)) continue;
     const age = daysSince(p.lastOpen);
     waiting.push(p.brand + " opened the proposal " + p.opens + " time" + (p.opens === 1 ? "" : "s") +
       ", last " + (age ? age + " day" + (age === 1 ? "" : "s") + " ago" : "today") + ", not accepted");
