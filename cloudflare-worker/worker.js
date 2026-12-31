@@ -435,6 +435,7 @@ export default {
     if (new URL(request.url).pathname.startsWith("/papers/")) return handlePaper(request, env, cors);
     if (new URL(request.url).pathname === "/intake") return takeIntake(request, env, ctx, cors);
     if (new URL(request.url).pathname === "/intake/file") return takeIntakeFile(request, env, cors);
+    if (new URL(request.url).pathname === "/intake/trouble") return takeIntakeTrouble(request, env, cors);
 
     if (new URL(request.url).pathname === "/note") {
       return takeNote(request, env, ctx, cors);
@@ -2925,6 +2926,21 @@ async function takeIntakeFile(request, env, cors) {
   const who = ((await sent.json()).answers.find((a) => a.id === "naam") || {}).a || "";
   const told = await telegramFile(env, new Blob([bytes]), name, "From the intern form: " + who.slice(0, 100));
   return json({ ok: true, told }, 201, cors);
+}
+
+/* A file that did not make it. The form says so here, so it never goes
+   unnoticed that answers came in without their files. */
+async function takeIntakeTrouble(request, env, cors) {
+  const text = await request.text();
+  if (text.length > 4000) return json({ error: "too long" }, 413, cors);
+  let body;
+  try { body = JSON.parse(text); } catch { return json({ error: "invalid JSON" }, 400, cors); }
+  if (!body || !await intakeKeyOk(body.key)) return json({ error: "unknown link" }, 403, cors);
+  const cut = (v, n) => esc(String(v || "").replace(/\s+/g, " ").trim().slice(0, n));
+  if (!cut(body.name, 120)) return json({ error: "a file name is needed" }, 400, cors);
+  const told = await telegram(env, "<b>Intern form: a file did not arrive</b>\n" + cut(body.name, 120) + (cut(body.who, 100) ? "\nFrom: " + cut(body.who, 100) : "") +
+    "\nReason: " + (cut(body.why, 200) || "unknown") + "\n\nAsk for it by WhatsApp or mail if it does not follow.");
+  return json({ ok: true, told: !!told }, 201, cors);
 }
 
 /* ============ PAPERWORK ============ */
